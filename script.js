@@ -49,10 +49,20 @@ const container = document.getElementById('canvas-container');
 const loadingEl = document.getElementById('loading');
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x020408);
+scene.background = new THREE.Color(0x08101b);
 
-const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 2000);
-camera.position.set(0, 28, 70);
+// 正交相机提供固定俯视的2D上帝视角，不再支持绕日旋转与俯仰。
+const viewHeight = 100;
+const camera = new THREE.OrthographicCamera(
+    -viewHeight * window.innerWidth / window.innerHeight / 2,
+    viewHeight * window.innerWidth / window.innerHeight / 2,
+    viewHeight / 2,
+    -viewHeight / 2,
+    0.1,
+    2000
+);
+camera.up.set(0, 0, -1);
+camera.position.set(0, 100, 0);
 camera.lookAt(0, 0, 0);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -62,18 +72,27 @@ container.appendChild(renderer.domElement);
 
 // 相机注视目标（固定太阳位置）
 const cameraTarget = new THREE.Vector3(0, 0, 0);
-const initialCameraOffset = camera.position.clone().sub(cameraTarget);
-let orbitYaw = Math.atan2(initialCameraOffset.x, initialCameraOffset.z);
-let orbitPitch = Math.asin(initialCameraOffset.y / initialCameraOffset.length());
+
+function updateOrthographicZoom() {
+    const aspect = window.innerWidth / window.innerHeight;
+    const height = viewHeight / zoomFactor;
+    camera.left = -height * aspect / 2;
+    camera.right = height * aspect / 2;
+    camera.top = height / 2;
+    camera.bottom = -height / 2;
+    camera.position.set(cameraTarget.x, 100, cameraTarget.z);
+    camera.lookAt(cameraTarget);
+    camera.updateProjectionMatrix();
+}
 
 // ============================================================
 // 3. 光照 + 星空
 // ============================================================
-scene.add(new THREE.AmbientLight(0x405060, 1.05));
-const sunLight = new THREE.PointLight(0xffdd99, 2.5, 0, 0);
+scene.add(new THREE.AmbientLight(0x6685ad, 1.55));
+const sunLight = new THREE.PointLight(0xffe0ad, 3.8, 0, 0);
 sunLight.position.set(0, 0, 0);
 scene.add(sunLight);
-const fillLight = new THREE.DirectionalLight(0x4466aa, 0.3);
+const fillLight = new THREE.DirectionalLight(0x668cff, 0.55);
 fillLight.position.set(-20, 30, 20);
 scene.add(fillLight);
 
@@ -90,7 +109,7 @@ function createStars() {
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    scene.add(new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffffff, size: 1.2, transparent: true, opacity: 0.85, sizeAttenuation: true })));
+    scene.add(new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffffff, size: 1.55, transparent: true, opacity: 1.0, sizeAttenuation: true })));
 }
 createStars();
 
@@ -276,11 +295,6 @@ const ZOOM_MIN = 0.35, ZOOM_MAX = 2.8;
 let pointerIndicator;
 let lastInteraction = 'none';
 let lastPointedBodyKey = null;
-let lastLeftPalmPosition = null;
-const ORBIT_SENSITIVITY = 2.4;
-const ORBIT_DEADZONE = 0.003;
-const MAX_PALM_DELTA = 0.05;
-const ORBIT_PITCH_LIMIT = Math.PI * 0.44;
 
 // 指尖 3D 指示器
 function initPointer() {
@@ -302,25 +316,20 @@ let hasSmoothedPointer = false;
 function classifyGesture(lm) {
     const wrist = lm[0], palm = lm[9];
     const tips = [lm[8], lm[12], lm[16], lm[20]];
-    const mcp = [lm[5], lm[9], lm[13], lm[17]];
 
     const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
-    // 各指尖到掌心距离
     const fingerDists = tips.map(t => dist(t, palm));
     const avg = fingerDists.reduce((a, b) => a + b, 0) / 4;
 
-    // 伸展判定：指尖到手腕距离相对指根到手腕距离
     const indexExtended = dist(lm[8], wrist) > dist(lm[5], wrist) * 1.55;
     const middleExtended = dist(lm[12], wrist) > dist(lm[9], wrist) * 1.45;
 
-    // 无名指和小指收拢；单指时中指也收拢
     const ringAndPinkyCurled =
         fingerDists[2] < dist(lm[13], wrist) * 1.15 &&
         fingerDists[3] < dist(lm[17], wrist) * 1.15;
     const middleCurled = fingerDists[1] < dist(lm[9], wrist) * 1.15;
 
-    // 拇指是否收拢
     const thumbCurled = dist(lm[4], palm) < dist(lm[2], wrist) * 1.2;
 
     if (indexExtended && middleExtended && ringAndPinkyCurled) return 'double';
@@ -338,7 +347,6 @@ function onHandResults(results) {
         hasSmoothedPointer = false;
         lastInteraction = 'none';
         lastPointedBodyKey = null;
-        lastLeftPalmPosition = null;
         return;
     }
 
@@ -349,9 +357,6 @@ function onHandResults(results) {
     for (let handIndex = 0; handIndex < results.multiHandLandmarks.length; handIndex++) {
         const lm = results.multiHandLandmarks[handIndex];
         const gesture = classifyGesture(lm);
-        const handedness = results.multiHandedness?.[handIndex]?.classification?.[0]?.label;
-        // Camera input is not mirrored, so MediaPipe's handedness labels need swapping.
-        const isLeftHand = handedness === 'Right';
 
         if (typeof drawConnectors !== 'undefined' && typeof HAND_CONNECTIONS !== 'undefined') {
             drawConnectors(overlayCtx, lm, HAND_CONNECTIONS, { color: '#4a9eff', lineWidth: 2 });
@@ -361,32 +366,6 @@ function onHandResults(results) {
         if (gesture === 'open') zoomDirection++;
         if (gesture === 'fist') zoomDirection--;
 
-        if (isLeftHand && gesture === 'open') {
-            const palmPosition = { x: 1 - lm[9].x, y: lm[9].y };
-            if (lastLeftPalmPosition) {
-                const deltaX = THREE.MathUtils.clamp(
-                    palmPosition.x - lastLeftPalmPosition.x,
-                    -MAX_PALM_DELTA,
-                    MAX_PALM_DELTA
-                );
-                const deltaY = THREE.MathUtils.clamp(
-                    palmPosition.y - lastLeftPalmPosition.y,
-                    -MAX_PALM_DELTA,
-                    MAX_PALM_DELTA
-                );
-                if (Math.abs(deltaX) > ORBIT_DEADZONE) orbitYaw += deltaX * ORBIT_SENSITIVITY;
-                if (Math.abs(deltaY) > ORBIT_DEADZONE) {
-                    orbitPitch = Math.max(
-                        -ORBIT_PITCH_LIMIT,
-                        Math.min(ORBIT_PITCH_LIMIT, orbitPitch - deltaY * ORBIT_SENSITIVITY)
-                    );
-                }
-            }
-            lastLeftPalmPosition = palmPosition;
-        } else {
-            lastLeftPalmPosition = null;
-        }
-
         if (gesture === 'point' || gesture === 'double') {
             pointerHand = lm;
             pointerGesture = gesture;
@@ -395,17 +374,7 @@ function onHandResults(results) {
 
     // 单手张开放大，握拳缩小。
     zoomFactor = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoomFactor + zoomDirection * 0.022));
-
-    // 相机围绕太阳定位；手势分别更新缩放距离与绕日角度。
-    const baseDist = 70;
-    const targetDist = baseDist / zoomFactor;
-    const horizontalDist = Math.cos(orbitPitch) * targetDist;
-    camera.position.set(
-        cameraTarget.x + Math.sin(orbitYaw) * horizontalDist,
-        cameraTarget.y + Math.sin(orbitPitch) * targetDist,
-        cameraTarget.z + Math.cos(orbitYaw) * horizontalDist
-    );
-    camera.lookAt(cameraTarget);
+    updateOrthographicZoom();
 
     // --- 单指选中，双指关闭信息 ---
     const interaction = pointerHand ? `${pointerGesture}` : 'none';
@@ -499,9 +468,8 @@ animate();
 // 8. 窗口自适应
 // ============================================================
 window.addEventListener('resize', () => {
-    camera.aspect = window.innerWidth / window.innerHeight;
-    camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
+    updateOrthographicZoom();
 });
 
 // ============================================================
